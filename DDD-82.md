@@ -29,7 +29,7 @@ The same gap shows up elsewhere:
 - Exactly-once for snapshot records. Initial snapshots restart from scratch and incremental snapshots re-read whole chunks, so snapshot reads have no stable identity and stay at-least-once.
 - Exactly-once across configuration changes that change which events a consumer sees: filters, SMTs, the table list, or an offset reset signal. Positions make these safe, because a replayed event is recognized or not, but events that were never seen are delivered as new.
 - Kafka Connect deployments. They already have KIP-618.
-- Ordering or comparing positions. A position supports equality only.
+- Relying on the order of positions. A sink compares positions for equality only. `source.sequence` also orders the events where the source allows it, but the design doesn't rely on it.
 
 ## Requirements
 
@@ -50,13 +50,13 @@ The design splits the responsibilities into three contexts:
 | **Coordination** | the engine and the offset store | the *commit boundary*: which offsets are stored, when, and together with what |
 | **Delivery** | the sink or engine consumer | its own *checkpoint* and the decision to skip an event |
 
-Today Delivery reaches into Capture's internals, the offset map, and Coordination tells Delivery nothing. With this design, Capture will publish an opaque event position, and Coordination will publish what each commit stored. Delivery will depend only on these two published contracts, never on an offset format.
+Today Delivery reaches into Capture's internals, the offset map, and Coordination tells Delivery nothing. With this design, Capture will publish the position of each event in `source.sequence`, and Coordination will publish what each commit stored. Delivery will depend only on these two published contracts, never on an offset format.
 
 Ubiquitous language:
 
 | Term | Meaning |
 |---|---|
-| Event position | An opaque string that identifies a streaming event and stays the same when the event is read again. Published by the connector. |
+| Event position | The `sequence` field of the `source` block of a streaming event, with its `op`: it identifies the event within its source partition and stays the same when the event is read again. Published by the connector. |
 | Resume point | The offset values a connector uses to decide where to start reading. Not part of the position. |
 | Commit | One flush of the offset store. It has an id, increasing from 1 for each engine run, and the offset it stored for each source partition. |
 | Commit participant | A component that the engine asks to prepare before a commit and tells about the result afterwards. |
@@ -64,53 +64,37 @@ Ubiquitous language:
 
 ### 1. Event position (Capture)
 
-#### SPI
+The position of a streaming change event is the `sequence` field of its `source` block, which the source schema of every connector already has as an optional string (`AbstractSourceInfo#sequence()`). An earlier version of this document proposed a header of its own; it moved to `sequence` after the discussion in debezium/dbz#3277 (see *Rejected Alternatives*).
 
-`OffsetContext` will get a new default method. It already holds the per-event state of every connector, including the per-adapter state in Oracle:
+#### Contract
 
-```java
-/**
- * Tells the position of the current event in the source: a value that is equal when the same event is read again
- * after a restart from any earlier stored offset, and different for two events that the connector can send apart
- * after a restart. It includes the values the connector uses to resume in the middle of a group of events with one
- * position in the source log, and leaves out the values that only tell where to resume.
- *
- * @return the position, or empty when the connector cannot tell one, as for snapshot reads
- */
-default Optional<String> getEventPosition() {
-    return Optional.empty();
-}
-```
+The `AbstractSourceInfo#sequence()` Javadoc and the "Event positions" section of `configuration/eos.adoc` will state it:
+- The sequence identifies a streaming data change event within its source partition: it is the same when the connector sends the event again after a restart from any earlier stored offset, and it differs for two events that the connector can send apart after a restart. The records of one change, such as the delete and the create of a primary key change, can share it, and their `op` tells them apart. A tombstone has no `source`; a sink can give it the position of the delete that it follows.
+- Where the source allows it, the sequence also orders the events of a partition, compared element by element. Each connector documents whether it does.
+- It is a JSON array of strings, but each element compares by the type of the value it holds: decimal numbers as numbers (`"9"` < `"10"`), fixed-width hexadecimal values as strings.
+- Events that a snapshot reads, including an incremental snapshot, and schema change events have no sequence: `AbstractSourceInfoStructMaker` leaves it out when `snapshot` isn't `false`, and `SchemaChangeEvent` drops it from its source, which would otherwise hold the sequence of the last data change event. A synthetic value, such as the primary key for snapshot reads, can come later.
+- Connectors fill it always. There is no option, since the field is already in every schema.
 
-`EventMetadataProvider.getEventSourcePosition` was considered and rejected; see *Rejected Alternatives*.
-
-#### Format and transport
-
-- A new option, `event.position.enabled` (default `false`), will make `EventDispatcher` add a `__debezium.event.position` header to streaming change events.
-- The value is `1|<source partition, keys sorted>|<connector position>[#n]`:
-  - `1` is the version of the format;
-  - the source partition makes positions unique across the partitions of a connector and across tasks;
-  - the connector position starts with a tag and version of its own, for example `pg1:` or `binlog1:`, so a connector can change it later;
-  - records that share a position will get `#1`, `#2`, ... in the order they are dispatched. This covers a delete and its tombstone, and the delete and create of a primary key change.
-- Consumers will read it with `ChangeEvent#eventPosition()` (embedded engine) and `BatchEvent#eventPosition()` (Quarkus and Debezium Server), without parsing headers.
-- The header survives the SMTs that copy headers with `newRecord`, such as `ExtractNewRecordState` and the outbox router. SMTs that drop headers, such as `DropHeaders`, will make the records at-least-once. A sink should count the streaming records without a position and warn about them.
+A consumer identifies an event by its source partition, `op` and `source.sequence`. A transformation that flattens the events, such as `ExtractNewRecordState`, removes `source` unless it adds the values back with `add.headers=op,source.sequence` (or `add.fields`). A sink should fail at start when such a transformation doesn't, and count the streaming records without a position.
 
 #### Per connector
 
-Each connector will define its position from the fields it already uses to resume, and add a test that stops in the middle of a transaction, resumes, and compares the positions with those of a run without a restart.
+Each connector builds its sequence from the values it already uses to resume, and has a test that stops in the middle of a transaction, resumes, and compares `op` and `source.sequence` with those of a run without a restart.
 
-| Connector | Position | Left out |
+| Connector | `sequence` | Orders the events |
 |---|---|---|
-| PostgreSQL | `lsn` + `lsn_events_processed` | `lsn_proc`, `lsn_commit`, `xmin`, `txId` |
-| MySQL / MariaDB | GTID if present, binlog file + event position + row | `server_id`, `ts_sec` |
-| SQL Server | `commit_lsn` + `change_lsn` + `command_id` if present + `event_serial_no` | |
-| Oracle LogMiner | the commit SCN of the event's transaction + `txId` + `txSeq` | `scn` (the low watermark) |
-| Oracle OLR | `scn` + `scn_idx` + `txId` | |
-| Oracle XStream | `lcr_position` | |
-| MongoDB | the resume token of the event | |
-| Db2, Informix, Vitess, Spanner, IBM i, Ingres | to be defined per connector, from the survey in debezium/dbz#3277 | |
+| PostgreSQL | `[commit LSN of the event's transaction, lsn, lsn_events_processed]`. pgoutput sends the commit LSN with BEGIN; with decoderbufs, which doesn't, the first element stays the last commit LSN | yes |
+| MySQL / MariaDB | with a GTID: `[gtid, event in the transaction, row]`; without: `[file, pos, row]` | only without a GTID, within one server |
+| SQL Server | `[commit_lsn, command_id, change_lsn, event_serial_no]` | yes, per database |
+| Oracle LogMiner | `[commit SCN of the event's transaction, txId, txSeq]` | no: on RAC, transactions of different redo threads can commit at the same SCN |
+| Oracle OLR | `[scn, scn_idx, txId]` | no |
+| Oracle XStream | `[lcr_position]` | no |
+| MongoDB | `[_data of the resume token]` | not relied on |
+| Db2, Informix, Vitess, Spanner, IBM i, Ingres | to be defined per connector, from the survey in debezium/dbz#3277. Spanner and CockroachDB already fill `sequence` with values of their own | |
 
-The InnoDB-based binary log of MariaDB 12.3 (`.ibb` files) reports the position of every event as 0, so file, position and row can't tell apart the events of a transaction. The MySQL / MariaDB connector will publish no position when the event position is 0, and those events stay at-least-once. A wrong position could make a sink skip an event it never wrote, so no position is the safe choice.
+- PostgreSQL: the first element was the last commit LSN, which after a restart before the first commit came from `lsn_proc`. The commit LSN of the event's own transaction doesn't depend on where the connector resumes. The third element tells apart the events at one LSN, such as the rows of a COPY.
+- MySQL and MariaDB: with a GTID the sequence survives a failover but doesn't order the transactions; without one, the file and position change after a failover, which means duplicates, never loss. The InnoDB-based binary log of MariaDB 12.3 (`.ibb` files) reports the position of every event as 0, but always has GTIDs, so its events get the first form.
+- Oracle: the buffered LogMiner adapter's `txSeq` counts the captured events of a transaction, so a change of the captured tables or of `log.mining.lob.enabled` between restarts can change the sequence of a replayed event, which means duplicates, never loss.
 
 Cassandra doesn't dispatch through `EventDispatcher` and would need its own change.
 
@@ -138,7 +122,7 @@ interface CommittedOffsets {
 - The engine will call the callback while it holds the lock that serializes commits, so the calls will follow the order of the commits across tasks. It won't call it when there was nothing to commit or the commit failed. A failure of the callback will be logged and won't fail the commit.
 - A sink will know which of its records a commit covered by comparing, per partition, the stored offset with the offsets of the records it handled. This compares opaque maps for equality, without parsing them.
 
-debezium/debezium#8596 implements this part.
+The first commits of debezium/debezium#8602 implement this part.
 
 #### 2.2 Commit participants
 
@@ -225,7 +209,7 @@ A commit with a transactional participant will run these steps:
 
 Rules:
 - An engine will accept at most one transactional participant, since one transaction can't span two destinations. It will fail at start if it has a second one, if the configured offset store isn't a `TransactionalOffsetStore`, or if the store's `transactionType()` can't take the participant's transaction.
-- The SPI will come with its first real store, the Kafka offset store, and will be tested with a real Kafka transaction: commit, abort and fencing (debezium/debezium#8622). An SPI tested only with a stand-in store would miss what the real stores need. The Kafka sink follows in debezium/dbz#1677.
+- The SPI will come with its first real store, the Kafka offset store, and will be tested with a real Kafka transaction: commit, abort and fencing (debezium/debezium#8602). An SPI tested only with a stand-in store would miss what the real stores need. The Kafka sink follows in debezium/dbz#1677.
 - **Kafka** (debezium/dbz#1677): the Kafka sink and the Kafka offset store will share one transactional producer, which will be the transaction. The Kafka offset store is Kafka Connect's `KafkaOffsetBackingStore`, so Debezium will need a store of its own around it that writes the offsets with the producer of the transaction, to the partition that `KafkaOffsetBackingStore` would choose for the key. A `transactional.id` per engine will fence a zombie instance, and the store will read the offsets with `read_committed`, as in KIP-618.
 - **JDBC:** with `JdbcOffsetBackingStore` configured on the target database, the transaction will be the sink's `java.sql.Connection`.
 - Reads will stay with the offset store. On start, the engine will read the offsets as it does today, so the tooling and signals that work on the offset store keep working, and the sink needs no restore logic.
@@ -246,8 +230,8 @@ sequenceDiagram
     participant E as Engine
     participant S as Zerobus sink
     participant Z as Zerobus
-    C->>E: event (position P)
-    E->>S: BatchEvent (eventPosition P)
+    C->>E: event (op and source.sequence P)
+    E->>S: BatchEvent (op and source.sequence P)
     S->>S: log P -> destination offset O
     S->>Z: ingest (offset O)
     E->>S: committed(id, stored offsets)
@@ -260,43 +244,39 @@ sequenceDiagram
 
 - `sourceKey()` and `isSnapshotOffset()` will go away. An event without a position will be written but not logged, so it stays at-least-once.
 - The size-based retention of the log will go away too, because pruning is exact.
-- The `tasks.max=1` restriction can be lifted. Positions include the source partition, and the commit tells, per partition, what was stored.
+- The `tasks.max=1` restriction can be lifted. The sink keys positions by source partition, and the commit tells, per partition, what was stored.
 
 ### 4. Exposure
 
-- **Embedded engine:** `ChangeEvent#eventPosition()`, `ConnectorCallback#offsetsCommitted(CommittedOffsets)`, and `Builder#using(CommitParticipant)`.
-- **Quarkus extensions:** `BatchEvent#eventPosition()`, and an `OffsetsCommittedEvent` that carries `CommittedOffsets` (debezium/debezium-quarkus#106). Commit participants will come later, as CDI beans the extension passes to `using(...)`.
+- **Embedded engine:** `source.sequence` in the change events, `ConnectorCallback#offsetsCommitted(CommittedOffsets)`, and `Builder#using(CommitParticipant)`.
+- **Quarkus extensions:** `source.sequence` through `BatchEvent#record()`, an `OffsetsCommittedEvent` that carries `CommittedOffsets` (debezium/debezium-quarkus#106), and commit participants as CDI beans that the extension passes to `using(...)` (debezium/debezium-quarkus#108).
 - **Debezium Server:** sinks will get both through the Quarkus extension.
 
 ### Implementation steps
 
-1. **Commit payload.** `offsetsCommitted(CommittedOffsets)` and `CommitTrackingOffsetStorageWriter` (debezium/debezium#8596, debezium/dbz#3265).
-2. **Event position core.** `OffsetContext#getEventPosition()`, `event.position.enabled`, the header and the consumer accessors (debezium/dbz#3277, debezium/debezium#8602).
-3. **Connector positions.** One PR per connector, each with a restart test:
-   - PostgreSQL (debezium/debezium#8603);
-   - MySQL and MariaDB (debezium/debezium#8604);
-   - SQL Server (debezium/debezium#8607);
-   - Oracle (LogMiner, OLR, XStream), with the Oracle maintainers (debezium/debezium#8611);
-   - MongoDB (debezium/debezium#8610);
-   - then the others.
-4. **Quarkus.** `OffsetsCommittedEvent` with `CommittedOffsets` (debezium/debezium-quarkus#106), `BatchEvent#eventPosition()` (debezium/debezium-quarkus#107), and the docs of the event (debezium/debezium#8605).
-5. **Zerobus sink.** Use the positions, prune exactly on commit, and lift `tasks.max=1` (debezium/debezium-server#362, debezium/dbz#3266).
-6. **Commit participants.** The `CommitParticipant` SPI, with checkpoint storage, carry-forward and restore in the engine (debezium/debezium#8612).
-7. **Transactional sinks.** `TransactionalOffsetStore` and its writer, together with the Kafka offset store (debezium/debezium#8622), then Kafka transactions in the Kafka sink (debezium/dbz#1677), then the JDBC offset store and the JDBC sink with its offsets in the target database, on top of step 6.
+The changes in debezium/debezium are one PR with a commit per step, debezium/debezium#8602, as the maintainers asked:
+
+1. **Commit payload.** `offsetsCommitted(CommittedOffsets)` and `CommitTrackingOffsetStorageWriter` (debezium/dbz#3265).
+2. **Event position core.** The `sequence` contract, and no sequence for snapshot and schema change events (debezium/dbz#3277).
+3. **Connector positions.** One commit per connector, each with a restart test: PostgreSQL, MySQL and MariaDB, SQL Server, MongoDB, and Oracle (LogMiner, OLR, XStream), with the Oracle maintainers; then the others.
+4. **Quarkus.** `OffsetsCommittedEvent` with `CommittedOffsets` (debezium/debezium-quarkus#106), and the docs of the event.
+5. **Zerobus sink.** Use `op` and `source.sequence`, prune exactly on commit, and lift `tasks.max=1` (debezium/debezium-server#362, debezium/dbz#3266).
+6. **Commit participants.** The `CommitParticipant` SPI, with checkpoint storage, carry-forward and restore in the engine, and its exposure in Quarkus (debezium/debezium-quarkus#108).
+7. **Transactional sinks.** `TransactionalOffsetStore` and its writer, together with the Kafka and the JDBC offset stores, then Kafka transactions in the Kafka sink (debezium/dbz#1677), then the JDBC sink with its offsets in the target database, on top of step 6.
 
 Steps 1–5 give idempotent sinks exactly-once and don't depend on step 6. Steps 6 and 7 can run in parallel with them.
 
 ## Backward Compatibility
 
-- All new methods will be default methods. Connectors that don't implement `getEventPosition()` will publish no position, so their events will stay at-least-once, as today.
-- With `event.position.enabled=false`, which is the default, records won't change. The option is off by default because otherwise every Kafka topic would get a new header.
+- All new methods will be default methods. Connectors that don't fill `sequence` will publish no position, so their events will stay at-least-once, as today.
+- The schemas don't change: `sequence` is already an optional field of every source schema. Its value changes: connectors that left it `null` fill it, snapshot reads and schema change events of PostgreSQL no longer have it, and the PostgreSQL array gets a third element, so a consumer that expects two elements must follow.
 - The offset format won't change unless a commit participant stores a checkpoint. Checkpoint keys will use a reserved prefix and will be stripped before connectors read the offset.
-- If a connector changes its position format, the versioned tag will make old and new positions differ. A sink will then write the events replayed across the upgrade again, which means duplicates, never loss.
-- `offsetsCommitted(CommittedOffsets)` will replace the no-argument `offsetsCommitted()` of #8596, which was never released.
+- If a connector changes the elements of its sequence, old and new positions differ. A sink will then write the events replayed across the upgrade again, which means duplicates, never loss.
+- `offsetsCommitted(CommittedOffsets)` will replace the no-argument `offsetsCommitted()` of an earlier version, which was never released.
 
 ## Testing
 
-- **Per connector:** a restart test that stops in the middle of a transaction (or in the middle of a multi-row event), resumes, and checks that the positions of all events equal those of a run without a restart, with no duplicates and no missing positions. A negative check, the same test without the in-group counter, must fail with duplicate positions.
+- **Per connector:** a restart test that stops in the middle of a transaction (or in the middle of a multi-row event), resumes, and checks that `op` and `source.sequence` of all events equal those of a run without a restart, with no duplicates and no missing positions. A negative check, the same test without the in-group counter, must fail with duplicate positions.
 - **Engine:** the commit payload with several tasks on their own partitions; offsets marked during a flush; a canceled flush; a callback failure. For participants: the order of the steps, abort, carry-forward across a dropped-record commit, and restore after a restart with the file store. For transactional participants: a failure before `commit()` stores neither the data nor the offsets, and a second engine with the same transactional id is fenced.
 - **Zerobus sink:** a crash in the middle of an OpenLogReplicator-like transaction, replayed from the middle, skips no event that was never sent.
 
@@ -304,6 +284,7 @@ Steps 1–5 give idempotent sinks exactly-once and don't depend on step 6. Steps
 
 - **The sink parses source offsets** (what #362 does today). It needs per-connector and per-adapter knowledge in every sink, and breaks silently when a connector changes its offsets.
 - **The sink skips replayed events by count.** A sink would store how many events it wrote after a commit and skip that many on restart. It depends on the source replaying exactly the same events in the same order. It skips the wrong events silently when filters, SMTs or the table list change between runs, or after an offset reset.
+- **A header of its own.** `OffsetContext#getEventPosition()` and a `__debezium.event.position` header behind an `event.position.enabled` option, the first version of this document (debezium/dbz#3277). `source.sequence` already exists in every schema and already orders the events of PostgreSQL, so a second field for the same thing would make consumers choose. What it missed, such as the rows of a COPY, goes into `sequence` itself.
 - **`EventMetadataProvider.getEventSourcePosition`.** It only feeds metrics, and it isn't unique: Oracle returns only `scn`.
 - **`markBatchFinished()` returning a boolean.** This breaks existing `RecordCommitter` implementations, and a boolean can't tell what a shared flush stored.
 - **The sink is the offset store.** The sink would implement the offset store and write the offsets with its data. Every sink would have to reimplement reading the offsets, which the engine needs before the sink starts, and the tooling that works on the offset store would not see them. It would also still need the commit boundary to know which offsets to store, since the tasks share one writer. Letting the existing Kafka and JDBC stores join the sink's transaction through their writers (2.3) gives the same atomicity, and the offsets stay serialized the way the store reads them.
@@ -312,20 +293,19 @@ Steps 1–5 give idempotent sinks exactly-once and don't depend on step 6. Steps
 ## Risks
 
 - **Commit latency.** Participants and callbacks will run under the commit lock. They should be short, and the docs will say so.
-- **Headers dropped by SMTs** make records at-least-once without notice, unless the sink counts records without a position. The design requires sinks to warn.
-- **MySQL failover.** The binlog file and position of an event change on another server, so after a failover the replayed events get new positions and are written again: duplicates, not loss. See question 5 in *Open Questions*.
+- **Flattening SMTs** remove `source`, and with it the position, unless they add `op` and `source.sequence` back. The design requires sinks to fail at start when such a transformation doesn't, and to count and warn about the streaming records without a position.
+- **MySQL failover without GTIDs.** The binlog file and position of an event change on another server, so after a failover the replayed events get new positions and are written again: duplicates, not loss. With GTIDs the sequence survives a failover.
 - **Zombie instances of a transactional sink.** Two engines writing with one transaction would break atomicity. Kafka fences them with the `transactional.id`. A JDBC participant needs the equivalent, for example a lock row taken in each transaction.
-- **Opt-in default.** `event.position.enabled` must be on for exactly-once. A sink that needs it should fail at start when it is off.
 
 ## Open Questions
 
 Each question comes with what this document proposes. The maintainers can confirm it or choose otherwise.
 
-1. @Naros, **where the position comes from.** Proposal: `OffsetContext#getEventPosition()`. The offset context already holds the per-event and per-adapter state, and the dispatcher has it at hand for every event; a separate interface would have to be looked up per connector. For Oracle, the proposal is the fields in the table above. If LogMiner's `txSeq` isn't stable when the sequence comes from the dispatch order, LogMiner would publish no position in that mode, and its events would stay at-least-once, as the *Requirements* ask. Does this match how the adapters resume?
+1. @Naros, **the Oracle sequence.** Where the position comes from was settled in debezium/dbz#3277: `source.sequence`. For Oracle, the proposal is the elements in the table above. Is there an ordering worth promising, at least without RAC, and should the buffered LogMiner adapter use a value that doesn't depend on the captured tables, such as the row's `SEQUENCE#`? (asked in debezium/debezium#8602)
 2. @jpechane, **the offset format and debezium/dbz#1677.** Proposal: checkpoints in the same offset entry, under `__debezium.commit.`, since it's the only layout that is atomic in every offset store. For debezium/dbz#1677, the Kafka sink would be a transactional participant (2.3) that shares its producer with the Kafka offset store. Does this fit the design discussed there?
 3. @vjuranek, **delegating the offsets to the sink.** Proposal: the offset store joins the sink's transaction (2.3), rather than the sink replacing the offset store (see *Rejected Alternatives*). Participants would be registered on `DebeziumEngine.Builder`, so embedded engine users get them too, and the Quarkus extension would register its CDI beans through it. Is this the delegation you had in mind?
-4. **The default of `event.position.enabled`.** Proposal: it stays off, in 4.0 too, and a sink that needs it fails at start when it is off. Otherwise every Kafka record would get a header that Kafka Connect users don't need, since KIP-618 covers them.
-5. **MySQL and MariaDB with GTIDs.** Proposal: `binlog1` keeps the binlog file and position, so a failover leads to duplicates, never loss. A position with only the GTID and the event and row within the transaction would survive a failover. It would come as `binlog2`, and only after a failover test shows that a replica writes the same events: row events can be split differently on another server, for example with another `binlog_row_event_max_size`. The same GTID and the event and row within the transaction would also give a position to the InnoDB-based binary log of MariaDB, which has none today.
+4. **Always or behind an option.** Settled in debezium/dbz#3277: connectors fill `sequence` always.
+5. **MySQL and MariaDB with GTIDs.** Settled in debezium/dbz#3277: with a GTID the sequence is the GTID and the event and row within the transaction, which survives a failover but doesn't order the transactions, and the docs say so. Row events can still be split differently on another server, for example with another `binlog_row_event_max_size`, which would mean duplicates, not loss.
 6. **Commit ids across restarts.** Proposal: no. An idempotent participant would recognize its state through the restored checkpoint, and a transactional one through its transaction, which is committed or aborted as a whole. Ids only order the commits of one engine run.
 
 ## References
@@ -334,7 +314,7 @@ Each question comes with what this document proposes. The maintainers can confir
 - debezium/dbz#3277: connector-published event position
 - debezium/dbz#1677: exactly-once for the Kafka sink
 - debezium/dbz#3266, debezium/debezium-server#362: exactly-once for the Zerobus sink, and the review that started this design
-- debezium/debezium#8596: committed offsets in the connector callback
+- debezium/debezium#8602: the changes in debezium/debezium, one commit per step
 - [KIP-618: Exactly-Once Support for Source Connectors](https://cwiki.apache.org/confluence/display/KAFKA/KIP-618%3A+Exactly-Once+Support+for+Source+Connectors)
 - [Kafka Connect `SinkTask#preCommit`](https://kafka.apache.org/39/javadoc/org/apache/kafka/connect/sink/SinkTask.html)
 - [Flink: end-to-end exactly-once with two-phase commit](https://flink.apache.org/2018/02/28/an-overview-of-end-to-end-exactly-once-processing-in-apache-flink-with-apache-kafka-too/)
